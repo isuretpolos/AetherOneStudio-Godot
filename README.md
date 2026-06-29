@@ -664,3 +664,520 @@ Optional element data with capture information:
 }
 
 This creates a bridge between the visual editor and the radionics simulation model. A drawn circle is no longer only a helper shape. It can become an active simulation object.
+
+## ESP32 USB Serial Bridge for Godot
+
+Godot does not need to talk directly to the serial port. A simple and robust solution is to run a small local Python bridge.
+
+The bridge does three things:
+
+1. Detect the ESP32 USB serial port.
+2. Read the serial stream from the ESP32.
+3. Accept string commands from Godot and forward them to the ESP32.
+
+Architecture:
+
+AetherOne Studio Godot
+  -> TCP localhost:7777
+  -> Python Serial Bridge
+  -> ESP32 over USB serial
+
+Example ESP32 output:
+
+TRNG:512
+TRNG:491
+LEVEL:2 HIT:YES
+
+Example Godot command sent to ESP32:
+
+START
+STOP
+TARGET:FIRE
+SESSION:{"target":"FIRE","maxScore":50}
+
+Install Python dependency:
+
+python -m pip install pyserial
+
+File: esp32_serial_bridge.py
+
+import serial
+import serial.tools.list_ports
+import socket
+import threading
+import time
+import sys
+
+BAUD_RATE = 115200
+TCP_HOST = "127.0.0.1"
+TCP_PORT = 7777
+
+serial_connection = None
+tcp_clients = []
+tcp_clients_lock = threading.Lock()
+
+ESP32_USB_HINTS = [
+    "ESP32",
+    "USB JTAG",
+    "USB Serial",
+    "CP210",
+    "CP210x",
+    "CH340",
+    "CH910",
+    "UART",
+    "Silicon Labs",
+    "WCH",
+    "FTDI"
+]
+
+ESP32_VID_PID_HINTS = {
+    # Common USB serial chips used on ESP32 boards.
+    (0x10C4, 0xEA60), # Silicon Labs CP210x
+    (0x1A86, 0x7523), # WCH CH340
+    (0x1A86, 0x55D4), # WCH CH9102
+    (0x0403, 0x6001), # FTDI
+    (0x303A, 0x1001), # Espressif native USB/JTAG serial, common on S2/S3/C3 boards
+}
+
+def list_serial_ports():
+    ports = list(serial.tools.list_ports.comports())
+
+    print("Available serial ports:")
+
+    for port in ports:
+        vid_pid = ""
+
+        if port.vid is not None and port.pid is not None:
+            vid_pid = f" VID:PID={port.vid:04X}:{port.pid:04X}"
+
+        print(f"  {port.device} | {port.description} | {port.manufacturer}{vid_pid}")
+
+    return ports
+
+def detect_esp32_port():
+    ports = list_serial_ports()
+
+    if not ports:
+        return None
+
+    scored_ports = []
+
+    for port in ports:
+        score = 0
+
+        text = " ".join([
+            str(port.device or ""),
+            str(port.description or ""),
+            str(port.manufacturer or ""),
+            str(port.product or ""),
+            str(port.hwid or "")
+        ]).upper()
+
+        for hint in ESP32_USB_HINTS:
+            if hint.upper() in text:
+                score += 10
+
+        if port.vid is not None and port.pid is not None:
+            if (port.vid, port.pid) in ESP32_VID_PID_HINTS:
+                score += 50
+
+        # On Windows ESP32 usually appears as COMx.
+        if port.device.upper().startswith("COM"):
+            score += 1
+
+        # On Linux it often appears as /dev/ttyUSBx or /dev/ttyACMx.
+        if "TTYUSB" in port.device.upper() or "TTYACM" in port.device.upper():
+            score += 1
+
+        scored_ports.append((score, port))
+
+    scored_ports.sort(key=lambda item: item[0], reverse=True)
+
+    best_score, best_port = scored_ports[0]
+
+    if best_score <= 0:
+        return None
+
+    print(f"Detected likely ESP32 port: {best_port.device}")
+    return best_port.device
+
+def open_esp32_serial(port_name):
+    print(f"Opening ESP32 serial port {port_name} at {BAUD_RATE} baud...")
+
+    connection = serial.Serial(
+        port=port_name,
+        baudrate=BAUD_RATE,
+        timeout=0.2,
+        write_timeout=0.5
+    )
+
+    # Many ESP32 boards reset when the serial port opens.
+    time.sleep(2.0)
+
+    print("Serial connection open.")
+    return connection
+
+def broadcast_to_godot(line):
+    message = (line + "\n").encode("utf-8", errors="replace")
+
+    with tcp_clients_lock:
+        dead_clients = []
+
+        for client in tcp_clients:
+            try:
+                client.sendall(message)
+            except OSError:
+                dead_clients.append(client)
+
+        for client in dead_clients:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+            tcp_clients.remove(client)
+
+def serial_reader_loop():
+    global serial_connection
+
+    print("Serial reader started.")
+
+    while True:
+        if serial_connection is None:
+            time.sleep(0.2)
+            continue
+
+        try:
+            raw = serial_connection.readline()
+
+            if not raw:
+                continue
+
+            line = raw.decode("utf-8", errors="replace").strip()
+
+            if line:
+                print("[ESP32]", line)
+                broadcast_to_godot(line)
+
+        except serial.SerialException as error:
+            print("Serial error:", error)
+            time.sleep(1.0)
+
+        except OSError as error:
+            print("Serial OS error:", error)
+            time.sleep(1.0)
+
+def handle_godot_client(client, address):
+    global serial_connection
+
+    print(f"Godot connected: {address}")
+
+    with tcp_clients_lock:
+        tcp_clients.append(client)
+
+    buffer = b""
+
+    try:
+        while True:
+            chunk = client.recv(1024)
+
+            if not chunk:
+                break
+
+            buffer += chunk
+
+            while b"\n" in buffer:
+                raw_line, buffer = buffer.split(b"\n", 1)
+                command = raw_line.decode("utf-8", errors="replace").strip()
+
+                if command == "":
+                    continue
+
+                print("[GODOT COMMAND]", command)
+
+                if serial_connection is not None and serial_connection.is_open:
+                    serial_connection.write((command + "\n").encode("utf-8"))
+                    serial_connection.flush()
+                else:
+                    print("Cannot send command. Serial port is not open.")
+
+    except OSError as error:
+        print("Godot client error:", error)
+
+    finally:
+        print(f"Godot disconnected: {address}")
+
+        with tcp_clients_lock:
+            if client in tcp_clients:
+                tcp_clients.remove(client)
+
+        try:
+            client.close()
+        except OSError:
+            pass
+
+def tcp_server_loop():
+    print(f"Starting TCP bridge on {TCP_HOST}:{TCP_PORT}")
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((TCP_HOST, TCP_PORT))
+    server.listen(5)
+
+    print("TCP bridge ready. Waiting for Godot...")
+
+    while True:
+        client, address = server.accept()
+        thread = threading.Thread(
+            target=handle_godot_client,
+            args=(client, address),
+            daemon=True
+        )
+        thread.start()
+
+def main():
+    global serial_connection
+
+    manual_port = None
+
+    if len(sys.argv) >= 2:
+        manual_port = sys.argv[1]
+
+    if manual_port:
+        port_name = manual_port
+        list_serial_ports()
+        print(f"Using manually selected port: {port_name}")
+    else:
+        port_name = detect_esp32_port()
+
+    if port_name is None:
+        print("No ESP32-like serial port detected.")
+        print("Run with a manual port, for example:")
+        print("  python esp32_serial_bridge.py COM5")
+        print("  python esp32_serial_bridge.py /dev/ttyUSB0")
+        return
+
+    serial_connection = open_esp32_serial(port_name)
+
+    serial_thread = threading.Thread(target=serial_reader_loop, daemon=True)
+    serial_thread.start()
+
+    tcp_server_loop()
+
+if __name__ == "__main__":
+    main()
+
+
+File: ESP32BridgeClient.gd
+
+extends Node
+
+signal esp32_line_received(line: String)
+signal esp32_connected
+signal esp32_disconnected
+
+const HOST := "127.0.0.1"
+const PORT := 7777
+
+var tcp := StreamPeerTCP.new()
+var connected := false
+var receive_buffer := ""
+
+func _ready() -> void:
+	connect_to_bridge()
+
+func _process(_delta: float) -> void:
+	if not connected:
+		return
+
+	tcp.poll()
+
+	var status := tcp.get_status()
+
+	if status == StreamPeerTCP.STATUS_NONE or status == StreamPeerTCP.STATUS_ERROR:
+		connected = false
+		esp32_disconnected.emit()
+		return
+
+	var available := tcp.get_available_bytes()
+
+	if available <= 0:
+		return
+
+	var data := tcp.get_utf8_string(available)
+	receive_buffer += data
+
+	while receive_buffer.contains("\n"):
+		var index := receive_buffer.find("\n")
+		var line := receive_buffer.substr(0, index).strip_edges()
+		receive_buffer = receive_buffer.substr(index + 1)
+
+		if line != "":
+			print("[ESP32]", line)
+			esp32_line_received.emit(line)
+
+func connect_to_bridge() -> void:
+	var error := tcp.connect_to_host(HOST, PORT)
+
+	if error != OK:
+		push_error("Could not connect to ESP32 bridge.")
+		return
+
+	while tcp.get_status() == StreamPeerTCP.STATUS_CONNECTING:
+		tcp.poll()
+		await get_tree().process_frame
+
+	if tcp.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+		connected = true
+		print("Connected to ESP32 bridge.")
+		esp32_connected.emit()
+	else:
+		push_error("ESP32 bridge connection failed.")
+
+func send_command(command: String) -> void:
+	if not connected:
+		push_warning("Cannot send command. ESP32 bridge is not connected.")
+		return
+
+	var message := command.strip_edges() + "\n"
+	tcp.put_data(message.to_utf8_buffer())
+
+func send_start() -> void:
+	send_command("START")
+
+func send_stop() -> void:
+	send_command("STOP")
+
+func send_target(target: String) -> void:
+	send_command("TARGET:" + target)
+
+func send_session_json(target: String, max_score: int, gap_threshold: float) -> void:
+	var session := {
+		"target": target,
+		"maxScore": max_score,
+		"gapThreshold": gap_threshold
+	}
+
+	send_command("SESSION:" + JSON.stringify(session))
+
+
+Example usage in another Godot script:
+
+extends Control
+
+@onready var bridge: Node = $ESP32BridgeClient
+@onready var log_label: Label = $LogLabel
+
+func _ready() -> void:
+	bridge.esp32_line_received.connect(_on_esp32_line_received)
+
+func _on_start_button_pressed() -> void:
+	bridge.send_command("START")
+
+func _on_stop_button_pressed() -> void:
+	bridge.send_command("STOP")
+
+func _on_fire_button_pressed() -> void:
+	bridge.send_command("TARGET:FIRE")
+
+func _on_esp32_line_received(line: String) -> void:
+	log_label.text = line
+
+	if line.begins_with("TRNG:"):
+		var value_text := line.replace("TRNG:", "")
+		var value := int(value_text)
+		print("TRNG value:", value)
+
+	if line.begins_with("LEVEL:"):
+		print("Level event:", line)
+
+
+Minimal ESP32 Arduino sketch for testing:
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("ESP32_READY");
+}
+
+void loop() {
+  if (Serial.available()) {
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+
+    if (command.length() > 0) {
+      Serial.print("COMMAND_RECEIVED:");
+      Serial.println(command);
+
+      if (command == "START") {
+        Serial.println("SESSION_STARTED");
+      }
+
+      if (command == "STOP") {
+        Serial.println("SESSION_STOPPED");
+      }
+
+      if (command.startsWith("TARGET:")) {
+        Serial.print("TARGET_SET:");
+        Serial.println(command.substring(7));
+      }
+
+      if (command.startsWith("SESSION:")) {
+        Serial.println("SESSION_JSON_RECEIVED");
+      }
+    }
+  }
+
+  int trngValue = esp_random() % 1024;
+
+  Serial.print("TRNG:");
+  Serial.println(trngValue);
+
+  delay(1000);
+}
+
+Run order:
+
+1. Connect ESP32 by USB.
+2. Flash the ESP32 sketch.
+3. Start the bridge:
+
+python esp32_serial_bridge.py
+
+or manually:
+
+python esp32_serial_bridge.py COM5
+
+4. Start AetherOne Studio Godot.
+5. Godot connects to localhost:7777.
+6. ESP32 stream appears in Godot.
+7. Godot can send string commands back to the ESP32.
+
+Notes:
+
+On Windows, the port is usually COM3, COM4, COM5, etc.
+
+On Linux, it is usually /dev/ttyUSB0 or /dev/ttyACM0.
+
+On macOS, it is usually /dev/cu.usbserial-* or /dev/cu.usbmodem-*.
+
+If automatic detection fails, let the user select the port manually from the printed list.
+
+For the final application, add a small connection panel:
+
+ESP32 Connection
+  Port: Auto / COM5 / ttyUSB0
+  Baud: 115200
+  [Connect]
+  [Start Stream]
+  [Stop Stream]
+  [Send Command]
+
+For AetherOne Studio, this bridge can later be used for:
+
+- TRNG stream
+- PSI trainer input
+- anomaly monitor input
+- radionic session commands
+- calibration commands
+- ESP32 status and diagnostics
